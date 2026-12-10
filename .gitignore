@@ -1,7 +1,7 @@
-.idea/
-.settings/
-data/
-htmlreports/
-logs/
-screenshots/
-testng.xml
+.venv/
+.env
+__pycache__/
+.pytest_cache/
+test-results/
+playwright-report/
+*.pyc
