@@ -3,17 +3,12 @@
 from __future__ import annotations
 
 import os
-import re
 from typing import Iterator
 
 import pytest
-from playwright.sync_api import Browser, Page, expect
+from playwright.sync_api import Browser, Page
 
-LOGIN_PATH = "/auth/login"
-USERNAME_FIELD = "#login_form_user_name"
-PASSWORD_FIELD = "#login_form_password"
-LOGIN_BUTTON = "#default-login-button"
-
+from pages.login import sign_in
 
 @pytest.fixture(scope="session")
 def base_url() -> str:
@@ -28,14 +23,6 @@ def base_url() -> str:
 def _sessions() -> dict[str, dict]:
     """The signed-in browser state of each role, filled the first time the role is needed."""
     return {}
-
-
-def sign_in(page: Page, username: str, password: str) -> None:
-    page.goto(LOGIN_PATH)
-    page.locator(USERNAME_FIELD).fill(username)
-    page.locator(PASSWORD_FIELD).fill(password)
-    page.locator(LOGIN_BUTTON).click()
-    expect(page).not_to_have_url(re.compile(re.escape(LOGIN_PATH)))
 
 
 @pytest.fixture(scope="session", autouse=True)
