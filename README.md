@@ -21,9 +21,9 @@ cp .env.example .env        # then fill it in; .env is not committed
 ```bash
 set -a; . ./.env; set +a
 .venv/bin/pytest                     # everything
-.venv/bin/pytest tests/issues        # the tests written for reported issues
-.venv/bin/pytest -m "issue"          # the same, by marker
-.venv/bin/pytest --headed --slowmo 300 tests/test_login.py
+.venv/bin/pytest tests/tickets       # one module
+.venv/bin/pytest -m issue            # only the tests written for reported issues
+.venv/bin/pytest --headed --slowmo 300 tests/authentication
 ```
 
 A test whose role has no account configured is skipped, not failed.
@@ -51,14 +51,27 @@ from `FAVEO_BASE_URL`, never from a test.
 - Assert with `expect(...)`, which waits. No fixed sleeps.
 - Data a test creates gets a unique name (a `uuid` suffix), and the test removes it where the
   interface allows.
-- Tests for a reported issue go in `tests/issues/`, are named `test_issue_<number>_<words>.py`
-  and are marked `@pytest.mark.issue(<number>)`.
+- A test written for a reported issue is named `test_issue_<number>_<words>.py`, is marked
+  `@pytest.mark.issue(<number>)`, and lives in the folder of the module the issue is about.
+
+## Modules
+
+Tests are kept by module, one folder per product area under `tests/`. A folder is created with
+its first test.
+
+`authentication`, `tickets`, `users`, `organizations`, `departments`, `teams`, `sla`, `email`,
+`knowledge_base`, `canned_responses`, `reports`, `dashboard`, `automation`, `admin_settings`,
+`client_panel`, `service_desk`, `livechat`, `rmm`, and `general` for what fits nowhere else.
+
+Paths, selectors and steps that several tests of a module share go in `pages/<module>.py`
+(`pages/login.py` is the first), so a changed selector is fixed in one place.
 
 ## Layout
 
 ```
-conftest.py          the fixtures above
-pytest.ini           markers and defaults
-tests/test_login.py  a first test: each role can sign in
-tests/issues/        one file per reported issue
+conftest.py                      the fixtures above
+pytest.ini                       markers and defaults
+pages/login.py                   the sign-in page: path, selectors, sign_in()
+tests/authentication/            tests of signing in
+tests/<module>/                  one folder per module
 ```
