@@ -184,14 +184,14 @@ def test_email_update_when_mobile_has_no_country_code(admin_page: Page, agent_fa
     assert _plain(before.get("country_code")) == "", "precondition: the agent must have no mobile country code"
 
     _open_edit(admin_page, agent)
-    expect(admin_page.locator("#mobile")).to_have_value(mobile)
+    expect(admin_page.locator("input#mobile")).to_have_value(mobile)
     expect(_dial_code(admin_page, "mobile").filter(has_text=re.compile(r"\+\d"))).to_have_count(0)
 
     new_email = _change_email_and_update(admin_page, agent, open_page=False)
 
     admin_page.reload()
     expect(admin_page.locator("#email")).to_have_value(new_email)
-    expect(admin_page.locator("#mobile")).to_have_value(mobile)
+    expect(admin_page.locator("input#mobile")).to_have_value(mobile)
 
     after = _get_agent(admin_page, agent["id"])
     assert after["email"] == new_email
@@ -206,7 +206,7 @@ def test_email_update_when_phone_has_no_country_code(admin_page: Page, agent_fac
     agent = agent_factory({"phone_number": phone})
 
     _open_edit(admin_page, agent)
-    expect(admin_page.locator("#phone_number")).to_have_value(phone)
+    expect(admin_page.locator("input#phone_number")).to_have_value(phone)
 
     new_email = _change_email_and_update(admin_page, agent, open_page=False)
 
@@ -224,7 +224,7 @@ def test_email_update_with_mobile_country_code_selected(admin_page: Page, agent_
 
     _open_edit(admin_page, agent)
     expect(_dial_code(admin_page, "mobile")).to_have_text("+91")
-    expect(admin_page.locator("#mobile")).to_have_value(mobile)
+    expect(admin_page.locator("input#mobile")).to_have_value(mobile)
 
     new_email = _change_email_and_update(admin_page, agent, open_page=False)
 
@@ -240,8 +240,8 @@ def test_email_update_without_any_phone_numbers(admin_page: Page, agent_factory)
     agent = agent_factory({})
 
     _open_edit(admin_page, agent)
-    expect(admin_page.locator("#phone_number")).to_have_value("")
-    expect(admin_page.locator("#mobile")).to_have_value("")
+    expect(admin_page.locator("input#phone_number")).to_have_value("")
+    expect(admin_page.locator("input#mobile")).to_have_value("")
 
     new_email = _change_email_and_update(admin_page, agent, open_page=False)
     expect(admin_page.get_by_text(REQUIRED_MESSAGE)).to_have_count(0)
@@ -314,7 +314,7 @@ def test_mobile_number_edit_still_validated(admin_page: Page, agent_factory):
 
     _open_edit(admin_page, agent)
     expect(_dial_code(admin_page, "mobile")).to_have_text("+91")
-    mobile_input = admin_page.locator("#mobile")
+    mobile_input = admin_page.locator("input#mobile")
 
     mobile_input.fill("123")
     expect(admin_page.get_by_text(INVALID_PHONE).first).to_be_visible()
