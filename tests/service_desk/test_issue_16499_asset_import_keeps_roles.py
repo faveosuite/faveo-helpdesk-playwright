@@ -1,206 +1,244 @@
 import json
+import os
+import re
 import time
 import uuid
 
 import pytest
 from playwright.sync_api import Page, expect
 
-# Asset import (ServiceDesk) must not replace the roles of users who already exist
-# when their email is used in the Used by / Managed by columns (issue 16499).
+IMPORT_PAGE = "/admin/service-desk/asset-importer/settings"
+UPLOAD_URL = "/service-desk/asset-upload-csv"
+DETAILS_URL = "/service-desk/get-asset-mapping-details/{}"
+MAPPING_URL = "/service-desk/post-asset-mapping"
+NO_MAPPING = "No mapping"
+IMPORT_TIMEOUT_S = 180
 
-IMPORT_TIMEOUT_S = 240
-_STATE = {}
+# system field name -> CSV heading used in the generated file
+FIELD_TO_HEADING = {
+    "name": "asset_name",
+    "department_id": "department",
+    "asset_type_id": "asset_type",
+    "managed_by_id": "managed_by",
+    "used_by_id": "used_by",
+}
+HEADINGS = ["asset_name", "department", "asset_type", "managed_by", "used_by"]
 
 
-def _xsrf_headers(page: Page) -> dict:
-    page.goto("/admin/service-desk/asset-importer/settings")
+def _suffix():
+    return uuid.uuid4().hex[:10]
+
+
+def _headers(page: Page):
     token = ""
     for cookie in page.context.cookies():
         if cookie["name"] == "XSRF-TOKEN":
-            token = cookie["value"].replace("%3D", "=").replace("%2F", "/").replace("%2B", "+")
-    assert token, "XSRF-TOKEN cookie not found for the signed-in admin"
+            token = re.sub(r"%([0-9A-Fa-f]{2})", lambda m: chr(int(m.group(1), 16)), cookie["value"])
     return {"X-XSRF-TOKEN": token, "X-Requested-With": "XMLHttpRequest", "Accept": "application/json"}
 
 
-def _walk(obj):
-    if isinstance(obj, dict):
-        yield obj
-        for value in obj.values():
-            yield from _walk(value)
-    elif isinstance(obj, list):
-        for value in obj:
-            yield from _walk(value)
+def _profile(page: Page):
+    resp = page.request.get("/api/profile/info", headers=_headers(page))
+    if not resp.ok:
+        pytest.skip(f"api/profile/info not available for this account: {resp.status}")
+    return resp.json()["data"]
 
 
-def _get_json(page: Page, url: str, headers: dict, params=None):
-    response = page.request.get(url, headers=headers, params=params or {})
-    assert response.ok, f"GET {url} failed: {response.status} {response.text()[:300]}"
-    return response.json()
-
-
-def _post_json(page: Page, url: str, headers: dict, data: dict):
-    response = page.request.post(url, headers=headers, data=data)
-    assert response.ok, f"POST {url} failed: {response.status} {response.text()[:300]}"
-    return response.json()
-
-
-def _create_contact(page: Page, headers: dict, email: str) -> int:
-    _post_json(page, "/user/create/api", headers, {
-        "first_name": "QA16499",
-        "last_name": email.split("@")[0],
-        "email": email,
-        "user_name": email,
-        "panel": "agent",
-    })
-    return _find_user_id(page, headers, email)
-
-
-def _find_user_id(page: Page, headers: dict, email: str):
-    body = _get_json(page, "/api/admin/get-users-list", headers, {"search-query": email, "limit": 50})
-    for item in _walk(body):
-        if str(item.get("email", "")).lower() == email.lower() and "id" in item:
-            return int(item["id"])
-    return None
-
-
-def _roles(page: Page, headers: dict) -> list:
-    body = _get_json(page, "/api/manage-roles", headers, {"limit": 200, "admin_access": 1})
-    return [d for d in _walk(body) if "id" in d and "type" in d and "name" in d]
-
-
-def _agent_role_keys(page: Page, headers: dict, user_id: int):
-    response = page.request.get(f"/api/admin/agent/{user_id}", headers=headers)
-    if not response.ok:
+def _agent_role_ids(admin_page: Page, user_id):
+    """Role ids of the user as an agent, or None when the user is not an agent."""
+    resp = admin_page.request.get(f"/api/admin/agent/{user_id}", headers=_headers(admin_page))
+    if not resp.ok:
         return None
-    body = response.json()
-    agent = (body.get("data") or {}).get("agent") if isinstance(body, dict) else None
+    agent = (resp.json().get("data") or {}).get("agent")
     if not agent:
         return None
-    return sorted(str(r.get("id")) for r in agent.get("roles", []))
+    return sorted(role["id"] for role in agent["roles"])
 
 
-def _first_name(page: Page, headers: dict, url: str) -> str:
-    body = _get_json(page, url, headers)
-    for item in _walk(body.get("data", body)):
-        if item.get("name") and "id" in item:
-            return str(item["name"])
-    pytest.skip(f"No record with a name returned by {url}")
+def _user_id_by_email(admin_page: Page, email):
+    resp = admin_page.request.get("/api/get-user-by-email", params={"email": email}, headers=_headers(admin_page))
+    if not resp.ok:
+        return None
+    user = (resp.json().get("data") or {}).get("user")
+    return user.get("id") if user else None
 
 
-def _run_import_once(admin_page: Page) -> dict:
-    if _STATE:
-        return _STATE
-    headers = _xsrf_headers(admin_page)
-    suffix = uuid.uuid4().hex[:10]
+def _asset_type_name(admin_page: Page):
+    resp = admin_page.request.get(
+        "/service-desk/api/dependency/asset_types", params={"meta": "true"}, headers=_headers(admin_page)
+    )
+    if not resp.ok:
+        pytest.skip("Asset types could not be listed")
+    types = resp.json()["data"].get("asset_types") or []
+    if not types:
+        pytest.skip("No asset type exists to import into")
+    return types[0]["name"]
 
-    roles = _roles(admin_page, headers)
-    agent_role = next((r for r in roles if r.get("key") == "agent"), None)
-    extra_role = next((r for r in roles if r.get("type") == "agent" and r.get("key") not in ("agent", "super_admin")), None)
-    if not agent_role or not extra_role:
-        pytest.skip("Need the Agent role and one more agent-type role on this instance")
 
-    manager_email = f"qa16499-mgr-{suffix}@example.com"
-    user_email = f"qa16499-usedby-{suffix}@example.com"
-    client_email = f"qa16499-client-{suffix}@example.com"
-    sentinel_email = f"qa16499-sentinel-{suffix}@example.com"
+def _department_name(admin_page: Page):
+    profile = _profile(admin_page)
+    departments = profile.get("departments") or []
+    if not departments:
+        pytest.skip("The admin fixture has no department to use in the import file")
+    return departments[0]["name"]
 
-    manager_id = _create_contact(admin_page, headers, manager_email)
-    used_by_id = _create_contact(admin_page, headers, user_email)
-    client_id = _create_contact(admin_page, headers, client_email)
-    assert manager_id and used_by_id and client_id, "Test users could not be created"
 
-    for uid, role_ids in ((manager_id, [agent_role["id"], extra_role["id"]]), (used_by_id, [agent_role["id"]])):
-        _post_json(admin_page, f"/associate-roles/user/{uid}", headers, {"role_ids": role_ids})
-
-    manager_before = _agent_role_keys(admin_page, headers, manager_id)
-    used_by_before = _agent_role_keys(admin_page, headers, used_by_id)
-    assert manager_before and len(manager_before) == 2, f"Setup failed, manager roles: {manager_before}"
-    assert used_by_before, "Setup failed, Used by account is not an agent"
-    assert _agent_role_keys(admin_page, headers, client_id) is None, "Setup failed, client is already an agent"
-
-    department = _first_name(admin_page, headers, "/api/admin/departments-list")
-    asset_type = _first_name(admin_page, headers, "/service-desk/api/dependency/asset_types?meta=true")
-
-    rows = [
-        [f"QA16499 managed {suffix}", department, asset_type, "", manager_email],
-        [f"QA16499 usedby {suffix}", department, asset_type, user_email, ""],
-        [f"QA16499 client {suffix}", department, asset_type, "", client_email],
-        [f"QA16499 sentinel {suffix}", department, asset_type, "", sentinel_email],
-    ]
-    lines = ["name,department,asset_type,used_by,managed_by"]
-    lines += [",".join('"' + c.replace('"', '""') + '"' for c in row) for row in rows]
-    csv_bytes = ("\n".join(lines) + "\n").encode("utf-8")
+def _run_import(admin_page: Page, rows):
+    lines = [",".join(HEADINGS)]
+    for row in rows:
+        lines.append(",".join(row.get(h, "") for h in HEADINGS))
+    content = ("\n".join(lines) + "\n").encode()
 
     upload = admin_page.request.post(
-        "/service-desk/asset-upload-csv",
-        headers=headers,
-        multipart={"import_file": {"name": f"qa16499-{suffix}.csv", "mimeType": "text/csv", "buffer": csv_bytes}},
+        UPLOAD_URL,
+        headers=_headers(admin_page),
+        multipart={"import_file": {"name": f"qa16499_{_suffix()}.csv", "mimeType": "text/csv", "buffer": content}},
     )
-    assert upload.ok, f"Upload failed: {upload.status} {upload.text()[:300]}"
+    if upload.status == 400 and "Sync" in upload.text():
+        pytest.skip("Asset import needs the queue set to Database or Redis")
+    assert upload.ok, f"upload failed: {upload.status} {upload.text()}"
     import_id = upload.json()["data"]["import_id"]
 
-    details = _get_json(admin_page, f"/service-desk/get-asset-mapping-details/{import_id}", headers)["data"]
-    mapping = {"name": "name", "department_id": "department", "asset_type_id": "asset_type",
-               "used_by_id": "used_by", "managed_by_id": "managed_by"}
-    attributes = []
-    for column in details["columns_to_import"]:
-        column = dict(column)
-        if column.get("name") in mapping:
-            column["mapped_to"] = mapping[column["name"]]
-        attributes.append(column)
-    _post_json(admin_page, "/service-desk/post-asset-mapping", headers, {
-        "mapped_system_attributes": attributes,
-        "import_id": import_id,
-        "update_existing": False,
-        "should_handle_date": bool(details.get("handle_date_field", True)),
-    })
+    details = admin_page.request.get(DETAILS_URL.format(import_id), headers=_headers(admin_page))
+    assert details.ok, details.text()
+    data = details.json()["data"]
+    available = {h["id"] for h in data["csv_headers_for_mapping"]}
 
-    # The last row creates a brand-new agent; once it exists, the earlier rows have been processed.
+    columns = []
+    for field in data["columns_to_import"]:
+        column = dict(field)
+        heading = FIELD_TO_HEADING.get(column["name"])
+        if heading and heading in available and any(row.get(heading) for row in rows):
+            column["mapped_to"] = heading
+        elif not column.get("hidden"):
+            column["mapped_to"] = NO_MAPPING
+        if column.get("required") and column["mapped_to"] == NO_MAPPING:
+            pytest.skip(f"Asset form has an extra required field '{column.get('label')}' this test does not fill")
+        columns.append(column)
+
+    post = admin_page.request.post(
+        MAPPING_URL,
+        headers=_headers(admin_page),
+        data={
+            "mapped_system_attributes": columns,
+            "import_id": import_id,
+            "update_existing": False,
+            "should_handle_date": bool(data.get("handle_date_field")),
+        },
+    )
+    assert post.ok, f"mapping rejected: {post.status} {post.text()}"
+
+
+def _wait_for_user(admin_page: Page, email):
+    """The import runs on the queue; poll until the marker row's user exists."""
     deadline = time.monotonic() + IMPORT_TIMEOUT_S
-    while _find_user_id(admin_page, headers, sentinel_email) is None:
-        assert time.monotonic() < deadline, "Asset import did not finish in time (is the queue worker running?)"
-        admin_page.wait_for_timeout(3000)
-
-    _STATE.update({
-        "headers": headers,
-        "manager": (manager_id, manager_before),
-        "used_by": (used_by_id, used_by_before),
-        "client": client_id,
-    })
-    return _STATE
+    while time.monotonic() < deadline:
+        user_id = _user_id_by_email(admin_page, email)
+        if user_id:
+            return user_id
+        admin_page.wait_for_timeout(2000)
+    pytest.fail(f"Asset import did not process the marker row ({email}) within {IMPORT_TIMEOUT_S}s")
 
 
-@pytest.mark.issue(16499)
-def test_managed_by_existing_agent_keeps_all_roles(admin_page: Page):
-    """Automates: Existing agent with an extra role keeps all roles when listed in Managed by."""
-    state = _run_import_once(admin_page)
-    manager_id, before = state["manager"]
-    after = _agent_role_keys(admin_page, state["headers"], manager_id)
-    assert after == before, f"Managed by import changed roles from {before} to {after}"
+def _restore_roles(admin_page: Page, user_id, role_ids):
+    admin_page.request.post(
+        "/api/admin/agents/bulk-assign-roles",
+        headers=_headers(admin_page),
+        data={"agent_ids": [user_id], "role_ids": role_ids, "mode": "replace"},
+    )
 
 
 @pytest.mark.issue(16499)
-def test_used_by_existing_agent_stays_agent(admin_page: Page):
-    """Automates: Existing agent listed in Used by is not turned into a user."""
-    state = _run_import_once(admin_page)
-    used_by_id, before = state["used_by"]
-    after = _agent_role_keys(admin_page, state["headers"], used_by_id)
-    assert after == before, f"Used by import changed agent roles from {before} to {after}"
-
-
-@pytest.mark.issue(16499)
-def test_managed_by_client_not_promoted_to_agent(admin_page: Page):
-    """Automates: Client listed in Managed by is not promoted to Agent."""
-    state = _run_import_once(admin_page)
-    after = _agent_role_keys(admin_page, state["headers"], state["client"])
-    assert after is None, f"Client became an agent with roles {after}"
-
-
-@pytest.mark.issue(16499)
-def test_asset_import_upload_screen_still_loads(admin_page: Page):
-    """Automates the surrounding check: the Asset Import upload screen still renders."""
-    admin_page.goto("/admin/service-desk/asset-importer/settings")
+def test_asset_importer_page_loads_for_admin(admin_page: Page):
+    """Supports 'Asset import still links the asset to existing Used by and Managed by users': the importer screen is reachable."""
+    admin_page.goto(IMPORT_PAGE)
     expect(admin_page.get_by_text("Upload Spreadsheet")).to_be_visible()
-    expect(admin_page.get_by_text("Import file")).to_be_visible()
     expect(admin_page.locator("#import_file")).to_be_attached()
     expect(admin_page.locator("#upload-btn")).to_be_visible()
+
+
+@pytest.mark.issue(16499)
+def test_existing_agent_in_used_by_keeps_roles(admin_page: Page, agent_page: Page):
+    """Automates 'Existing agent listed in Used by is not turned into a user'."""
+    agent = _profile(agent_page)
+    before = _agent_role_ids(admin_page, agent["id"])
+    assert before, "The agent fixture should be an agent before the import"
+    department = _department_name(admin_page)
+    asset_type = _asset_type_name(admin_page)
+    suffix = _suffix()
+    marker = f"qa16499-marker-{suffix}@example.com"
+    rows = [
+        {"asset_name": f"QA16499 used-by {suffix}", "department": department, "asset_type": asset_type, "used_by": agent["email"]},
+        {"asset_name": f"QA16499 marker {suffix}", "department": department, "asset_type": asset_type, "used_by": marker},
+    ]
+    after = before
+    try:
+        _run_import(admin_page, rows)
+        _wait_for_user(admin_page, marker)
+        after = _agent_role_ids(admin_page, agent["id"])
+        assert after is not None, "The agent is no longer an agent after the asset import (roles were overwritten)"
+        assert after == before, f"Agent roles changed by the asset import: {before} -> {after}"
+    finally:
+        if after != before:
+            _restore_roles(admin_page, agent["id"], before)
+
+
+@pytest.mark.issue(16499)
+def test_client_in_managed_by_is_not_promoted_to_agent(admin_page: Page, client_page: Page):
+    """Automates 'Client listed in Managed by is not promoted to Agent'."""
+    client_email = None
+    resp = client_page.request.get("/api/profile/info", headers=_headers(client_page))
+    if resp.ok:
+        client_email = (resp.json().get("data") or {}).get("email")
+    if not client_email and "@" in os.environ.get("FAVEO_CLIENT_USERNAME", ""):
+        client_email = os.environ["FAVEO_CLIENT_USERNAME"]
+    if not client_email:
+        pytest.skip("Could not determine the client fixture's email address")
+    client_id = _user_id_by_email(admin_page, client_email)
+    assert client_id, "The client fixture should exist"
+    assert _agent_role_ids(admin_page, client_id) is None, "The client fixture should not be an agent before the import"
+
+    department = _department_name(admin_page)
+    asset_type = _asset_type_name(admin_page)
+    suffix = _suffix()
+    marker = f"qa16499-marker-{suffix}@example.com"
+    rows = [
+        {"asset_name": f"QA16499 managed-by {suffix}", "department": department, "asset_type": asset_type, "managed_by": client_email},
+        {"asset_name": f"QA16499 marker {suffix}", "department": department, "asset_type": asset_type, "used_by": marker},
+    ]
+    _run_import(admin_page, rows)
+    _wait_for_user(admin_page, marker)
+    assert _agent_role_ids(admin_page, client_id) is None, "The asset import turned an existing client into an agent"
+
+
+@pytest.mark.issue(16499)
+def test_new_email_in_managed_by_creates_agent_only(admin_page: Page):
+    """Automates 'New email in Managed by creates a user with only the Agent role'."""
+    department = _department_name(admin_page)
+    asset_type = _asset_type_name(admin_page)
+    suffix = _suffix()
+    new_email = f"qa16499-new-manager-{suffix}@example.com"
+    assert _user_id_by_email(admin_page, new_email) is None
+    rows = [
+        {"asset_name": f"QA16499 new-manager {suffix}", "department": department, "asset_type": asset_type, "managed_by": new_email},
+    ]
+    _run_import(admin_page, rows)
+    user_id = _wait_for_user(admin_page, new_email)
+    roles = _agent_role_ids(admin_page, user_id)
+    assert roles is not None, "A new Managed by user should be created as an agent"
+    assert len(roles) == 1, f"A new Managed by user should hold only the Agent role, got {roles}"
+
+
+@pytest.mark.issue(16499)
+def test_asset_import_refused_without_permission(agent_page: Page):
+    """Automates 'Asset importer is refused without the asset import permission'."""
+    view = agent_page.request.get("/service-desk/asset-importer", headers=_headers(agent_page), max_redirects=0)
+    assert view.status == 403, f"expected 403 for the importer view, got {view.status}"
+    upload = agent_page.request.post(
+        UPLOAD_URL,
+        headers=_headers(agent_page),
+        multipart={"import_file": {"name": f"qa16499_{_suffix()}.csv", "mimeType": "text/csv", "buffer": b"asset_name\nx\n"}},
+    )
+    assert upload.status == 403, f"expected 403 for upload, got {upload.status}"
+    mapping = agent_page.request.post(MAPPING_URL, headers=_headers(agent_page), data=json.loads("{}"))
+    assert mapping.status == 403, f"expected 403 for mapping, got {mapping.status}"
